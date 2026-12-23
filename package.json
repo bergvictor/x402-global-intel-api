@@ -1,0 +1,17 @@
+{
+  "name": "x402-global-intel-api",
+  "version": "1.0.0",
+  "description": "Cloudflare Workers x402 v2 Pay-Per-Call Base Mainnet USDC API for DNS Email Verification, US Federal Contracts (USASpending), FDA Drug Recalls (OpenFDA), ClinicalTrials.gov v2, and US SEC EDGAR Filings.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
