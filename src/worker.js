@@ -10,9 +10,111 @@ import {
   searchUsSpending,
   verifyEmail,
 } from './clients.js';
-import { handlePaidRequest } from './x402.js';
+import { buildPaymentRequiredBody, handlePaidRequest, verifyAndExecutePaid } from './x402.js';
 
 const SERVICE_TITLE = 'Global Compliance, SEC EDGAR, FDA, Trials & Email Intel x402 API';
+
+const MCP_TOOLS = [
+  {
+    name: 'service_info',
+    description: 'Free tool returning pricing, Base Mainnet USDC x402 payment details, and endpoint catalog.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'verify_email',
+    description: 'Verify email syntax, disposable/role status, mail provider, and live DNS MX/SPF/DMARC via Cloudflare DoH. Paid: $0.01 Base USDC via x402.',
+    inputSchema: { type: 'object', required: ['email'], properties: { email: { type: 'string' } } },
+  },
+  {
+    name: 'search_us_spending',
+    description: 'Search live US federal contract awards (USASpending.gov v2). Paid: $0.01 Base USDC via x402.',
+    inputSchema: { type: 'object', properties: { keyword: { type: 'string' }, agency: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 } } },
+  },
+  {
+    name: 'search_fda_enforcement',
+    description: 'Search US OpenFDA drug recall and enforcement reports. Paid: $0.01 Base USDC via x402.',
+    inputSchema: { type: 'object', properties: { query: { type: 'string' }, status: { type: 'string' }, classification: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 } } },
+  },
+  {
+    name: 'search_clinical_trials',
+    description: 'Search ClinicalTrials.gov v2 clinical studies. Paid: $0.01 Base USDC via x402.',
+    inputSchema: { type: 'object', properties: { condition: { type: 'string' }, intervention: { type: 'string' }, status: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 } } },
+  },
+  {
+    name: 'get_sec_company',
+    description: 'Fetch US SEC EDGAR company profile and recent 10-K/10-Q/8-K/Form 4 filings by CIK. Paid: $0.02 Base USDC via x402.',
+    inputSchema: { type: 'object', required: ['cik'], properties: { cik: { type: 'string' }, form: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 } } },
+  },
+];
+
+async function handleMcpRequest(request, env, origin, fetchImpl) {
+  let msg;
+  try {
+    msg = await request.json();
+  } catch {
+    return jsonRes({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid JSON' } }, 400);
+  }
+  const id = msg?.id ?? null;
+  const method = msg?.method;
+  if (method === 'notifications/initialized') return new Response(null, { status: 202, headers: { 'Access-Control-Allow-Origin': '*' } });
+  if (method === 'ping') return jsonRes({ jsonrpc: '2.0', id, result: {} });
+  if (method === 'initialize') {
+    return jsonRes({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'x402-global-intel-api', version: '1.1.0' },
+      },
+    });
+  }
+  if (method === 'tools/list') {
+    return jsonRes({ jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } });
+  }
+  if (method === 'tools/call') {
+    const name = msg?.params?.name;
+    const args = msg?.params?.arguments || {};
+    if (name === 'service_info') {
+      return jsonRes({
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify(buildDiscovery(origin, env), null, 2) }] },
+      });
+    }
+    const paymentRaw = msg?.params?._meta?.['x402/payment'] || request.headers.get('PAYMENT-SIGNATURE') || request.headers.get('X-PAYMENT');
+    const dispatch = {
+      verify_email: { routeSpec: ROUTES.emailVerify, resourceUrl: `${origin}/v1/email/verify`, handler: () => verifyEmail(args.email || '') },
+      search_us_spending: { routeSpec: ROUTES.usSpending, resourceUrl: `${origin}/v1/us/spending`, handler: () => searchUsSpending({ keyword: args.keyword || '', agency: args.agency || '', limit: args.limit || 10 }) },
+      search_fda_enforcement: { routeSpec: ROUTES.fdaEnforcement, resourceUrl: `${origin}/v1/fda/enforcement`, handler: () => searchFdaEnforcement({ query: args.query || '', status: args.status || '', classification: args.classification || '', limit: args.limit || 10 }) },
+      search_clinical_trials: { routeSpec: ROUTES.clinicalTrials, resourceUrl: `${origin}/v1/trials/search`, handler: () => searchClinicalTrials({ condition: args.condition || '', intervention: args.intervention || '', status: args.status || '', limit: args.limit || 10 }) },
+      get_sec_company: { routeSpec: ROUTES.secCompany, resourceUrl: `${origin}/v1/sec/company/${encodeURIComponent(String(args.cik || '{cik}'))}`, handler: () => getSecCompany(args.cik || '', { form: args.form || '', limit: args.limit || 15 }) },
+    }[name];
+    if (!dispatch) {
+      return jsonRes({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${name}` } }, 400);
+    }
+    const res = await verifyAndExecutePaid({ ...dispatch, paymentRaw, env, fetchImpl });
+    if (!res.ok) {
+      if (res.status === 402 && res.requirements) {
+        return jsonRes({
+          jsonrpc: '2.0',
+          id,
+          error: { code: 402, message: res.error || 'Payment Required (Base Mainnet USDC via x402)', data: buildPaymentRequiredBody(res.requirements, SERVICE_TITLE) },
+        }, 402);
+      }
+      return jsonRes({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: res.error, charged: false }) }] } });
+    }
+    return jsonRes({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        _meta: { 'x402/payment-response': res.receipt },
+        content: [{ type: 'text', text: JSON.stringify(res.data, null, 2) }],
+      },
+    });
+  }
+  return jsonRes({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } }, 404);
+}
 
 export const ROUTES = {
   emailVerify: {
@@ -159,8 +261,8 @@ export async function handleFetch(request, env, { fetchImpl = fetch } = {}) {
       status: 204,
       headers: {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-PAYMENT, PAYMENT-SIGNATURE',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-PAYMENT, PAYMENT-SIGNATURE, Mcp-Session-Id',
       },
     });
   }
@@ -168,20 +270,25 @@ export async function handleFetch(request, env, { fetchImpl = fetch } = {}) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
 
+  if (path === '/mcp' && request.method === 'POST') return handleMcpRequest(request, env, url.origin, fetchImpl);
+  if (path === '/.well-known/x402') {
+    return jsonRes({ version: 1, resources: Object.values(ROUTES).map((r) => `${url.origin}${r.path}`) });
+  }
   if (path === '/' || path === '/.well-known/x402.json') return jsonRes(buildDiscovery(url.origin, env));
   if (path === '/favicon.ico' || path === '/favicon.svg') {
     const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0F172A"/><circle cx="32" cy="32" r="18" fill="none" stroke="#38BDF8" stroke-width="3.5"/><path d="M14 32h36M32 14a26 26 0 0 1 0 36M32 14a26 26 0 0 0 0 36" fill="none" stroke="#22D3EE" stroke-width="2.5"/></svg>';
     return new Response(svg, { headers: { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400' } });
   }
-  if (path === '/health') return jsonRes({ ok: true, service: 'x402-global-intel-api', network: env.NETWORK || 'eip155:8453' });
+  if (path === '/health') return jsonRes({ ok: true, service: 'x402-global-intel-api', network: env.NETWORK || 'eip155:8453', facilitator: env.FACILITATOR_URL || 'https://facilitator.payai.network', mcp: `${url.origin}/mcp` });
   if (path === '/openapi.json') return jsonRes(buildOpenApi(url.origin, env));
-  if (path === '/.well-known/agent-card.json') {
+  if (path === '/.well-known/agent-card.json' || path === '/.well-known/agent.json') {
     return jsonRes({
       name: SERVICE_TITLE,
-      description: 'Pay-per-call Base Mainnet USDC API via x402 for DNS email verification, USASpending federal awards, OpenFDA recalls, ClinicalTrials.gov v2, and SEC EDGAR filings.',
+      description: 'Pay-per-call Base Mainnet USDC API & Streamable HTTP MCP server via x402 for DNS email verification, USASpending federal awards, OpenFDA recalls, ClinicalTrials.gov v2, and SEC EDGAR filings.',
       url: url.origin,
-      version: '1.0.0',
-      capabilities: { x402: true, network: env.NETWORK || 'eip155:8453', asset: env.USDC_ASSET, payTo: env.PAY_TO },
+      mcp: `${url.origin}/mcp`,
+      version: '1.1.0',
+      capabilities: { x402: true, mcp: true, network: env.NETWORK || 'eip155:8453', asset: env.USDC_ASSET, payTo: env.PAY_TO },
       skills: Object.values(ROUTES).map((r) => ({ id: r.path, name: r.path, description: r.description, priceUsdc: r.priceUsd })),
     });
   }
@@ -189,8 +296,9 @@ export async function handleFetch(request, env, { fetchImpl = fetch } = {}) {
     const lines = [
       `# ${SERVICE_TITLE}`,
       `Base URL: ${url.origin}`,
-      `Payment Protocol: x402 v2 (HTTP 402, Base Mainnet USDC to ${env.PAY_TO})`,
-      `Discovery JSON: ${url.origin}/.well-known/x402.json`,
+      `Payment Protocol: x402 v2 (HTTP 402, Base Mainnet USDC eip155:8453 to ${env.PAY_TO})`,
+      `Streamable HTTP MCP: POST ${url.origin}/mcp (free initialize, tools/list, and service_info)`,
+      `Discovery JSON: ${url.origin}/.well-known/x402 and ${url.origin}/.well-known/x402.json`,
       `OpenAPI 3.1: ${url.origin}/openapi.json`,
       '',
       '## Paid Endpoints (No API key or signup required — pay per call via x402)',

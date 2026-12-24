@@ -21,13 +21,27 @@ function makePaidFacilitator(calls = []) {
 }
 
 test('Discovery endpoints return 200 without payment', async () => {
-  for (const p of ['/', '/.well-known/x402.json', '/.well-known/agent-card.json', '/openapi.json', '/llms.txt', '/favicon.svg', '/health']) {
+  for (const p of ['/', '/.well-known/x402', '/.well-known/x402.json', '/.well-known/agent-card.json', '/.well-known/agent.json', '/openapi.json', '/llms.txt', '/favicon.svg', '/health']) {
     const res = await handleFetch(new Request(`https://api.example.workers.dev${p}`), TEST_ENV);
     assert.equal(res.status, 200, `Expected 200 for ${p}`);
   }
   const disc = await (await handleFetch(new Request('https://api.example.workers.dev/.well-known/x402.json'), TEST_ENV)).json();
   assert.equal(disc.payTo, TEST_ENV.PAY_TO);
   assert.equal(disc.endpoints.length, 5);
+
+  const listRes = await handleFetch(new Request('https://api.example.workers.dev/mcp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  }), TEST_ENV);
+  assert.equal((await listRes.json()).result.tools.length, 6);
+
+  const unpaid = await handleFetch(new Request('https://api.example.workers.dev/mcp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'verify_email', arguments: { email: 'support@stripe.com' } } }),
+  }), TEST_ENV);
+  assert.equal(unpaid.status, 402);
 });
 
 test('Unpaid request returns 402 with x402 v2 Bazaar metadata & PAYMENT-REQUIRED header', async () => {
